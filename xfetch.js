@@ -1,51 +1,199 @@
-const http = require('https');
+const https = require('https');
 
-const API_KEY = process.env.XCLAW_API_KEY || process.env.CRYPTOHUNT_API_KEY;
+const DEFAULT_API_HOST = 'pro.xclaw.info';
+const LEGACY_ENV_ENABLED = process.env.XFETCH_ALLOW_LEGACY_ENV === '1';
+const API_KEY = process.env.XFETCH_API_KEY || (LEGACY_ENV_ENABLED ? (process.env.XCLAW_API_KEY || process.env.CRYPTOHUNT_API_KEY) : null);
+const X_API_BEARER_TOKEN = process.env.XFETCH_X_BEARER_TOKEN || process.env.X_BEARER_TOKEN || null;
+const API_HOST = validateApiHost(process.env.XFETCH_API_HOST || DEFAULT_API_HOST);
+const REQUEST_TIMEOUT_MS = 15000;
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 
-function requestXClaw(path, method, body) {
-    if (!API_KEY) {
-        console.error("Error: XCLAW_API_KEY or CRYPTOHUNT_API_KEY environment variable is missing.");
-        process.exit(1);
+function validateApiHost(value) {
+    const host = String(value || '').trim().toLowerCase();
+    if (!host) throw new Error('XFETCH_API_HOST is empty.');
+    if (host.includes('://') || host.includes('/') || host.includes('?') || host.includes('#')) {
+        throw new Error('XFETCH_API_HOST must be a bare hostname without protocol or path.');
     }
-    const BASE_URL = 'pro.xclaw.info';
+    if (!/^[a-z0-9.-]+$/i.test(host)) {
+        throw new Error(`Invalid XFETCH_API_HOST: ${host}`);
+    }
+
+    const blockedHosts = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1']);
+    if (blockedHosts.has(host) || host.endsWith('.local')) {
+        throw new Error(`Refusing unsafe XFETCH_API_HOST: ${host}`);
+    }
+
+    return host;
+}
+
+function requireEnv(value, message) {
+    if (!value || !String(value).trim()) {
+        throw new Error(message);
+    }
+    return String(value).trim();
+}
+
+function parseIntInRange(value, fallback, min, max) {
+    const parsed = Number.parseInt(value, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(Math.max(parsed, min), max);
+}
+
+/**
+ * Generic HTTPS request helper
+ */
+function httpsRequest(options, body) {
     return new Promise((resolve, reject) => {
-        const options = {
-            hostname: BASE_URL,
-            path: path,
-            method: method,
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer ' + API_KEY
-            }
-        };
-        const req = http.request(options, (res) => {
+        const req = https.request(options, (res) => {
             let data = '';
-            res.on('data', (chunk) => data += chunk);
+            let totalBytes = 0;
+            res.on('data', (chunk) => {
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_RESPONSE_BYTES) {
+                    req.destroy(new Error(`Response exceeds ${MAX_RESPONSE_BYTES} bytes.`));
+                    return;
+                }
+                data += chunk;
+            });
             res.on('end', () => {
                 if (res.statusCode >= 200 && res.statusCode < 300) {
-                    try {
-                        const parsed = JSON.parse(data);
-                        if (parsed && (parsed.status === false || (parsed.code && parsed.code !== 200))) {
-                            reject(new Error(parsed.msg || parsed.errMsg || "API Error"));
-                        } else {
-                            resolve(parsed);
-                        }
-                    } catch (e) {
-                        resolve(data);
-                    }
+                    try { resolve(JSON.parse(data)); }
+                    catch (e) { resolve(data); }
                 } else {
                     reject(new Error(`HTTP ${res.statusCode}: ${data}`));
                 }
             });
         });
         req.on('error', (e) => reject(e));
-        if (body) req.write(JSON.stringify(body));
+        req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+            req.destroy(new Error(`Request timed out after ${REQUEST_TIMEOUT_MS}ms.`));
+        });
+        if (body) req.write(typeof body === 'string' ? body : JSON.stringify(body));
         req.end();
     });
 }
 
 /**
- * Data slimming function - extracts key fields from raw API responses
+ * XFetch API request
+ */
+function requestAPI(path, method, body) {
+    const apiKey = requireEnv(
+        API_KEY,
+        "Missing API key. Set XFETCH_API_KEY. Legacy env fallback is disabled unless XFETCH_ALLOW_LEGACY_ENV=1."
+    );
+    return httpsRequest({
+        hostname: API_HOST,
+        path: path,
+        method: method,
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + apiKey
+        }
+    }, body);
+}
+
+/**
+ * X.com Official API v2 request
+ */
+function requestX(path) {
+    const bearerToken = requireEnv(
+        X_API_BEARER_TOKEN,
+        "Missing X API bearer token. Set XFETCH_X_BEARER_TOKEN or X_BEARER_TOKEN."
+    );
+    return httpsRequest({
+        hostname: 'api.x.com',
+        path: path,
+        method: 'GET',
+        headers: {
+            'Authorization': 'Bearer ' + bearerToken
+        }
+    });
+}
+
+/**
+ * Fetch tweet detail via X.com API v2
+ */
+async function fetchTweetDetailX(tweetId) {
+    const fields = 'tweet.fields=text,created_at,public_metrics,author_id,conversation_id,in_reply_to_user_id,referenced_tweets,entities,attachments,note_tweet';
+    const expansions = 'expansions=author_id,referenced_tweets.id,referenced_tweets.id.author_id,attachments.media_keys';
+    const userFields = 'user.fields=name,username,description,public_metrics,profile_image_url';
+    const mediaFields = 'media.fields=url,preview_image_url,type,alt_text';
+    const path = `/2/tweets/${tweetId}?${fields}&${expansions}&${userFields}&${mediaFields}`;
+    return await requestX(path);
+}
+
+/**
+ * Fetch user tweets via X.com API v2
+ */
+async function fetchUserTweetsX(username, count) {
+    // First get user ID by username
+    const userPath = `/2/users/by/username/${username}?user.fields=name,username,description,public_metrics`;
+    const userRes = await requestX(userPath);
+    if (!userRes.data || !userRes.data.id) throw new Error(`User @${username} not found`);
+
+    const userId = userRes.data.id;
+    const fields = 'tweet.fields=text,created_at,public_metrics,entities,note_tweet';
+    const path = `/2/users/${userId}/tweets?max_results=${Math.min(count, 100)}&${fields}`;
+    const tweetsRes = await requestX(path);
+    return { user: userRes.data, tweets: tweetsRes.data || [] };
+}
+
+/**
+ * Fetch conversation thread via X.com API v2
+ */
+async function fetchConversationX(tweetId) {
+    // Get the original tweet first to find conversation_id
+    const tweet = await fetchTweetDetailX(tweetId);
+    if (!tweet.data) return tweet;
+
+    const convId = tweet.data.conversation_id || tweetId;
+    const fields = 'tweet.fields=text,created_at,public_metrics,author_id,in_reply_to_user_id,conversation_id,note_tweet';
+    const expansions = 'expansions=author_id';
+    const userFields = 'user.fields=name,username';
+    const path = `/2/tweets/search/recent?query=conversation_id:${convId}&${fields}&${expansions}&${userFields}&max_results=100`;
+
+    let thread;
+    try {
+        thread = await requestX(path);
+    } catch (e) {
+        // Search endpoint may require higher API tier, fall back to just the tweet
+        thread = null;
+    }
+
+    return { original: tweet, thread };
+}
+
+/**
+ * Format tweet for display
+ */
+function formatTweet(tweet, includes) {
+    const users = {};
+    if (includes && includes.users) {
+        includes.users.forEach(u => { users[u.id] = u; });
+    }
+    const author = users[tweet.author_id] || {};
+    const metrics = tweet.public_metrics || {};
+    const text = (tweet.note_tweet && tweet.note_tweet.text) || tweet.text || '';
+
+    return {
+        author: author.name || 'Unknown',
+        handle: author.username || 'unknown',
+        text: text,
+        time: tweet.created_at,
+        metrics: {
+            likes: metrics.like_count || 0,
+            retweets: metrics.retweet_count || 0,
+            replies: metrics.reply_count || 0,
+            views: metrics.impression_count || 0,
+            quotes: metrics.quote_count || 0,
+            bookmarks: metrics.bookmark_count || 0
+        },
+        link: `https://x.com/i/status/${tweet.id}`
+    };
+}
+
+/**
+ * Data slimming function for API responses
  */
 function slimTweets(rawData, options = { limit: 15, mode: 'slim' }) {
     if (!rawData) return [];
@@ -125,6 +273,13 @@ async function fetchProfileById(userId) {
     const id = String(userId || '').trim();
     if (!id) return null;
 
+    // Try X.com API v2 first
+    try {
+        const res = await requestX(`/2/users/${id}?user.fields=name,username,description`);
+        if (res.data) return { id: res.data.id, handle: res.data.username, name: res.data.name };
+    } catch (_) {}
+
+    // Fallback to API
     const attempts = [
         ['/user/profile', { user_id: id }],
         ['/user/profile', { id }],
@@ -135,7 +290,7 @@ async function fetchProfileById(userId) {
 
     for (const [path, payload] of attempts) {
         try {
-            const res = await requestXClaw(path, 'POST', payload);
+            const res = await requestAPI(path, 'POST', payload);
             const root = (res && (res.data || res.profile || res.user)) || res;
             if (!root || typeof root !== 'object') continue;
 
@@ -146,9 +301,7 @@ async function fetchProfileById(userId) {
             if (handle || name) {
                 return { id: resolvedId, handle, name };
             }
-        } catch (_) {
-            // try next candidate endpoint
-        }
+        } catch (_) {}
     }
 
     return null;
@@ -159,7 +312,6 @@ async function enrichSocialActions(actions, usersMap = {}, options = {}) {
     const normalized = list.map(item => normalizeSocialAction(item, options));
     const cache = new Map();
 
-    // Use twitter_users from same API response first (fastest + most accurate)
     Object.entries(usersMap || {}).forEach(([id, user]) => {
         const root = user || {};
         const profile = root.profile || {};
@@ -170,7 +322,6 @@ async function enrichSocialActions(actions, usersMap = {}, options = {}) {
         }
     });
 
-    // Fallback: resolve missing IDs via profile lookup
     const idsToResolve = [...new Set(normalized.map(x => x.target_id).filter(Boolean))]
         .filter(id => !cache.has(String(id)));
 
@@ -194,23 +345,106 @@ async function main() {
     const command = (args[0] || '').toLowerCase();
     const normalizedCommand = (command === 'analyze' || command === 'crawl') ? 'tweets' : command;
 
-    // Extract flags globally
     const isFullMode = args.includes('--full');
     const isVerboseRequested = args.includes('--verbose');
     const mode = isFullMode ? 'full' : 'slim';
 
-    // Filter out flags, keep positional args only
     args = args.filter(arg => arg !== '--full' && arg !== '--verbose');
 
     try {
         switch (normalizedCommand) {
+            case 'detail': {
+                const tweetArg = requireArg(args[1], "Tweet URL or ID is required.");
+                const tweetId = tweetArg.includes('/') ? tweetArg.split('/').pop().split('?')[0] : tweetArg;
+
+                // Try X.com API v2 first
+                try {
+                    const result = await fetchConversationX(tweetId);
+                    const original = result.original;
+                    const formatted = formatTweet(original.data, original.includes);
+
+                    const output = {
+                        info: `Tweet detail for ${tweetId} [Source: X.com API v2]`,
+                        tweet: formatted,
+                        media: original.includes && original.includes.media ? original.includes.media : [],
+                        referenced_tweets: original.data.referenced_tweets || []
+                    };
+
+                    if (result.thread && result.thread.data) {
+                        output.thread = result.thread.data.map(t => formatTweet(t, result.thread.includes));
+                    }
+
+                    console.log(JSON.stringify(output, null, 2));
+                } catch (e) {
+                    // Fallback to API
+                    const res = await requestAPI('/tweet/tweet_detail', 'POST', { tweet_id: tweetId });
+                    console.log(JSON.stringify(res, null, 2));
+                }
+                break;
+            }
+
+            case 'tweets': {
+                const username = requireArg(args[1], "Username/Handle is required.").replace('@', '').trim();
+                const count = parseIntInRange(args[2], 20, 1, 100);
+
+                // Try X.com API v2 first
+                try {
+                    const result = await fetchUserTweetsX(username, count);
+                    const tweets = result.tweets.map(t => ({
+                        author: result.user.name,
+                        handle: result.user.username,
+                        text: (t.note_tweet && t.note_tweet.text) || t.text || '',
+                        time: t.created_at,
+                        metrics: t.public_metrics || {},
+                        link: `https://x.com/${result.user.username}/status/${t.id}`
+                    }));
+
+                    console.log(JSON.stringify({
+                        info: `Recent tweets for @${username} [Source: X.com API v2, Count: ${count}]`,
+                        note: isVerboseRequested ? '--verbose is ignored for X.com API v2 responses.' : undefined,
+                        user: {
+                            name: result.user.name,
+                            handle: result.user.username,
+                            description: result.user.description,
+                            metrics: result.user.public_metrics
+                        },
+                        tweets
+                    }, null, 2));
+                } catch (e) {
+                    // Fallback to API
+                    let result;
+                    const payload = { handle: username, maxResults: count, verbose: isVerboseRequested };
+                    try {
+                        result = await requestAPI('/tweet/kol_tweets', 'POST', payload);
+                        if (!Array.isArray(result)) throw new Error("Switch to fallback");
+                    } catch (e2) {
+                        try {
+                            const profile = await requestAPI('/user/profile_by_handle', 'POST', { handle: username });
+                            if (!profile || !profile.id) throw new Error("User not found");
+                            payload.user_id = profile.id;
+                            delete payload.handle;
+                            const fallbackResult = await requestAPI('/tweet/user_tweets', 'POST', payload);
+                            result = (fallbackResult && fallbackResult.tweets) ? fallbackResult.tweets : fallbackResult;
+                        } catch (fallbackError) {
+                            console.error("All sources failed:", fallbackError.message);
+                            result = [];
+                        }
+                    }
+                    console.log(JSON.stringify({
+                        info: `Recent tweets for @${username} [Source: API, Mode: ${mode}, Count: ${count}]`,
+                        tweets: slimTweets(result, { limit: count, mode })
+                    }, null, 2));
+                }
+                break;
+            }
+
             case 'hot': {
-                const hours = parseInt(args[1]) || 24;
+                const hours = parseIntInRange(args[1], 24, 1, 168);
                 const group = args[2] || 'cn';
                 const tag = args[3] || null;
                 const payload = { hours, group };
                 if (tag) payload.tag = tag;
-                const rawData = await requestXClaw('/tweet/hot_tweets', 'POST', payload);
+                const rawData = await requestAPI('/tweet/hot_tweets', 'POST', payload);
                 const trending = slimTweets(rawData, { limit: 10, mode });
                 console.log(JSON.stringify({
                     info: `Top hot tweets (${hours}h, ${group}${tag ? ', ' + tag : ''}) [Mode: ${mode}]`,
@@ -219,47 +453,9 @@ async function main() {
                 break;
             }
 
-            case 'tweets': {
-                const username = requireArg(args[1], "Username/Handle is required.").replace('@', '').trim();
-                const count = parseInt(args[2]) || 20;
-                let result;
-
-                const payload = {
-                    handle: username,
-                    maxResults: count,
-                    verbose: isVerboseRequested
-                };
-
-                try {
-                    result = await requestXClaw('/tweet/kol_tweets', 'POST', payload);
-                    if (!Array.isArray(result)) {
-                        throw new Error("Not a tracking KOL, switch to fallback");
-                    }
-                } catch (e) {
-                    try {
-                        const profile = await requestXClaw('/user/profile_by_handle', 'POST', { handle: username });
-                        if (!profile || !profile.id) throw new Error("User not found");
-
-                        payload.user_id = profile.id;
-                        delete payload.handle;
-                        const fallbackResult = await requestXClaw('/tweet/user_tweets', 'POST', payload);
-                        result = (fallbackResult && fallbackResult.tweets) ? fallbackResult.tweets : fallbackResult;
-                    } catch (fallbackError) {
-                        console.error("Fallback failed:", fallbackError.message);
-                        result = [];
-                    }
-                }
-
-                console.log(JSON.stringify({
-                    info: `Recent tweets for @${username} [Mode: ${mode}, Count: ${count}, Verbose: ${isVerboseRequested}]`,
-                    tweets: slimTweets(result, { limit: count, mode })
-                }, null, 2));
-                break;
-            }
-
             case 'ghost': {
                 const handle = requireArg(args[1], "Handle is required.").replace('@', '').trim();
-                const deleted = slimTweets(await requestXClaw('/tweet/deleted_tweets', 'POST', { handle }), { limit: 10, mode });
+                const deleted = slimTweets(await requestAPI('/tweet/deleted_tweets', 'POST', { handle }), { limit: 10, mode });
                 console.log(JSON.stringify({
                     info: `Deleted (Ghost) tweets for @${handle}`,
                     deleted,
@@ -270,7 +466,7 @@ async function main() {
 
             case 'traces': {
                 const handle = requireArg(args[1], "Handle is required.").replace('@', '').trim();
-                const result = await requestXClaw('/user/profile_history', 'POST', { handle });
+                const result = await requestAPI('/user/profile_history', 'POST', { handle });
                 console.log(JSON.stringify({
                     info: `Identity Traces (Profile change history) for @${handle}`,
                     history: result.profile_history || result.data || result
@@ -280,8 +476,8 @@ async function main() {
 
             case 'social': {
                 const handle = requireArg(args[1], "Handle is required.").replace('@', '').trim();
-                const follows = await requestXClaw('/social/follow_relation', 'POST', { handle });
-                const unfollows = await requestXClaw('/social/unfollow_relation', 'POST', { handle });
+                const follows = await requestAPI('/social/follow_relation', 'POST', { handle });
+                const unfollows = await requestAPI('/social/unfollow_relation', 'POST', { handle });
 
                 const followActions = follows.following_action || follows.followed_action || follows.data || [];
                 const unfollowActions = unfollows.unfollowing_action || unfollows.unfollowed_action || unfollows.data || [];
@@ -306,8 +502,8 @@ async function main() {
                 const handle = requireArg(args[1], "Handle is required.").replace('@', '').trim();
 
                 const [rankResult, soulResult] = await Promise.all([
-                    requestXClaw('/data/xclaw', 'POST', { handle }),
-                    requestXClaw('/ai/soul_index', 'POST', { handle })
+                    requestAPI('/data/xclaw', 'POST', { handle }),
+                    requestAPI('/ai/soul_index', 'POST', { handle })
                 ]);
 
                 const root = rankResult.data || rankResult;
@@ -346,21 +542,13 @@ async function main() {
                 break;
             }
 
-            case 'detail': {
-                const tweetArg = requireArg(args[1], "Tweet URL or ID is required.");
-                const tweetId = tweetArg.includes('/') ? tweetArg.split('/').pop().split('?')[0] : tweetArg;
-                const res = await requestXClaw('/tweet/tweet_detail', 'POST', { tweet_id: tweetId });
-                console.log(JSON.stringify(res, null, 2));
-                break;
-            }
-
             case 'draft': {
-                const hours = parseInt(args[1]) || 24;
+                const hours = parseIntInRange(args[1], 24, 1, 168);
                 const group = args[2] || 'cn';
                 const tag = args[3] || null;
                 const payload = { hours, group };
                 if (tag) payload.tag = tag;
-                const rawData = await requestXClaw('/tweet/hot_tweets', 'POST', payload);
+                const rawData = await requestAPI('/tweet/hot_tweets', 'POST', payload);
                 const top5 = slimTweets(rawData, { limit: 5, mode });
                 console.log(JSON.stringify({
                     instruction: 'Based on these Top 5 viral topics, create 3 diverse tweet drafts.',

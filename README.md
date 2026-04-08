@@ -1,6 +1,6 @@
 # XFetch - X/Twitter Intelligence Skill for Claude Code
 
-A Claude Code skill that provides real-time X/Twitter social data and insights via the [XClaw](https://apidashboard.xclaw.info) API.
+A Claude Code skill that provides real-time X/Twitter social data and insights via a configurable backend plus optional direct calls to the official X API.
 
 ## Features
 
@@ -16,8 +16,17 @@ A Claude Code skill that provides real-time X/Twitter social data and insights v
 ## Prerequisites
 
 - Node.js
-- **API Key**: Set `XCLAW_API_KEY` in your environment
-- **Get your Key**: Visit [apidashboard.xclaw.info](https://apidashboard.xclaw.info) and login with Twitter to claim free credits
+- **Third-party API Key**: Set `XFETCH_API_KEY` for the configurable backend
+- **Official X API Token**: Set `XFETCH_X_BEARER_TOKEN` for direct `api.x.com` calls
+- **Optional API Host Override**: Set `XFETCH_API_HOST` to a bare hostname only
+- **Legacy env fallback disabled by default**: `XCLAW_API_KEY` and `CRYPTOHUNT_API_KEY` are only read when `XFETCH_ALLOW_LEGACY_ENV=1`
+
+## Safety Notes
+
+- Do not inline tokens in the command line or commit them to config files.
+- Keep third-party backend credentials separate from official X API bearer tokens unless you explicitly intend to reuse them.
+- `XFETCH_API_HOST` rejects localhost, `.local`, and URL-style values with protocol or path.
+- Network requests time out after 15 seconds and large responses are capped.
 
 ## Installation as Claude Code Skill
 
@@ -59,7 +68,7 @@ node xfetch.js draft 24 cn
 ### Flags
 
 - `--full`: Include raw text and HTML content in output
-- `--verbose`: Include reply tweets (for `tweets` command)
+- `--verbose`: Backend-specific expansion flag. It is ignored for direct `api.x.com` tweet fetches.
 
 ## Output
 

@@ -1,16 +1,24 @@
 ---
 name: xfetch
-description: "X/Twitter Intelligence Skill. Fetches real-time tweets, KOL analysis, deleted tweet detection, profile history, and social relation tracking via XClaw API. Use this skill whenever the user wants to fetch tweets from a specific Twitter/X user, find trending crypto tweets, analyze a KOL account, check deleted tweets, track follow/unfollow actions, or get tweet details. Triggers on: xclaw, xfetch, tweets, twitter, X posts, KOL analysis, trending tweets, deleted tweets, social tracking."
+description: "X/Twitter Intelligence Skill. Fetches real-time tweets, KOL analysis, deleted tweet detection, profile history, and social relation tracking via configurable API. Use this skill whenever the user wants to fetch tweets from a specific Twitter/X user, find trending crypto tweets, analyze a KOL account, check deleted tweets, track follow/unfollow actions, or get tweet details. Triggers on: xfetch, tweets, twitter, X posts, KOL analysis, trending tweets, deleted tweets, social tracking."
 allowed-tools: Bash(node:*) Read
 ---
 
 # XFetch: X/Twitter Intelligence
 
-Provides real-time social data and insights from the XClaw engine.
+Provides real-time social data and insights from a configurable API backend.
 
 ## Prerequisites
-- **API Key Required**: Set `XCLAW_API_KEY` in your environment. (`CRYPTOHUNT_API_KEY` is supported as legacy fallback.)
-- **Get your Key**: Visit [apidashboard.xclaw.info](https://apidashboard.xclaw.info) and login with Twitter to claim free credits.
+- **Third-party API Key**: Set `XFETCH_API_KEY` for the configurable backend.
+- **Official X API Token**: Set `XFETCH_X_BEARER_TOKEN` for direct calls to `api.x.com`.
+- **Legacy env fallback disabled by default**: `XCLAW_API_KEY` and `CRYPTOHUNT_API_KEY` are only read when `XFETCH_ALLOW_LEGACY_ENV=1`.
+- **API Host** (optional): Set `XFETCH_API_HOST` to override the default backend hostname. Use a bare hostname only, not a URL.
+
+## Safety Rules
+- Never put tokens inline in the command invocation.
+- Never paste tokens into chat or save them in skill examples.
+- Prefer `XFETCH_X_BEARER_TOKEN` for official X API access and `XFETCH_API_KEY` for the third-party backend; do not reuse one token for both unless you explicitly intend that.
+- Do not set `XFETCH_API_HOST` to localhost, a LAN IP, or a URL with a path/query.
 
 ## Commands
 
@@ -29,7 +37,7 @@ Run via: `node <skill-dir>/xfetch.js <command> [args] [--full] [--verbose]`
 
 ### Flags
 - `--full`: Include raw text and HTML content in output
-- `--verbose`: Include reply tweets (for `tweets` command)
+- `--verbose`: Backend-specific expansion flag. It is ignored for direct `api.x.com` tweet fetches.
 
 ### Legacy aliases
 - `analyze` and `crawl` both map to `tweets`
